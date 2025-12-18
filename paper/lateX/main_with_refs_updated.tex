@@ -1,0 +1,588 @@
+\documentclass[Afour,times,sagev]{sagej}
+
+\usepackage{graphicx}
+\usepackage{url}
+
+\def\volumeyear{2025}
+
+\runninghead{A00046411}
+
+\title{Uncovering Bias in Football Player Rating Systems}
+
+\author{Jatin Assudani}
+
+\affiliation{\affilnum{1}School of Computer Science, Technological University Dublin, Dublin, Ireland}
+\email{A00046411@myTuDublin.ie}
+
+\begin{document}
+\setlength{\parskip}{0.5\baselineskip}   % half a line between paragraphs
+
+\begin{abstract}
+Data-driven rating systems now play a central role in modern football, shaping scouting practices, fan engagement and even player market value. Yet concerns persist that these systems are neither transparent nor fair, and that attributes such as nationality or league may systematically influence ratings beyond on-field performance. This study examines these issues using the FIFA~23 male players dataset as a large-scale case study of algorithmic evaluation in sport.
+
+We analyse how player attributes are used to predict the in-game \emph{Overall} rating and whether learned models reproduce existing bias related to nationality and league. Using a stratified random sample of 1{,}000{,}000 player-season rows, we perform feature engineering and train four regression models: Linear Regression, Random Forest, XGBoost and Support Vector Regression (SVR). Tree-based ensembles substantially outperform both linear and kernel-based approaches, with the Random Forest achieving a test RMSE of approximately 0.804 and an $R^2$ of 0.987. This near-perfect fit indicates that the rating system depends on non-linear interactions between attributes rather than simple additive rules.
+
+Taking the Random Forest as a proxy for the game’s internal logic, we conduct a fairness audit by thresholding predictions at Overall $\ge 80$ and computing Demographic Parity, Equal Opportunity (True Positive Rate) and Disparate Impact Ratio (DIR). League-based bias is relatively limited (DIR $\approx 0.97$ for non–Top-5 leagues), but nationality-based disparities are more pronounced. Established football nations such as Belgium ($DIR \approx 1.44$) and Germany ($DIR \approx 1.19$) are predicted to have elite players substantially more often than the reference group (England), while countries such as Norway ($DIR \approx 0.87$) experience disparate impact.
+
+Explainability analysis using SHAP (SHapley Additive exPlanations) shows that \texttt{movement\_reactions} and \texttt{potential} are dominant drivers of predictions, overshadowing more tangible skill metrics. An ablation study in which the controversial \texttt{international\_reputation} feature is removed leaves both $R^2$ and fairness metrics virtually unchanged, indicating that bias is redundantly encoded in other correlated attributes. Finally, we demonstrate a post-processing mitigation strategy that adjusts group-specific decision thresholds to equalise True Positive Rates across leagues, illustrating a feasible route towards more equitable algorithmic assessment in sports analytics.
+\end{abstract}
+
+
+\maketitle
+
+\section{Introduction}
+The extensive datafication of professional sport has fundamentally reshaped how athletes are evaluated. Today, an athlete’s value is increasingly determined not only by their observable performance on the pitch but also by the digital footprint they leave in databases, scouting platforms, and simulations. Among these digital representations, player ratings in the FIFA video game franchise (developed by Electronic Arts) have gained a level of cultural and commercial influence that rivals— and in some cases surpasses—traditional scouting methods.\cite{GoalRatings,AlbertiniThesis,AI_FootballScouting_SLR}
+
+With millions of users interacting with these virtual players every day, the ``Overall'' rating---a number between 1 and 99---has become widely regarded as a definitive metric of quality in public discourse. It influences fan expectations, may affect how players view themselves, and arguably shapes the subconscious expectations of real-world recruiters who grew up with the game.\cite{GoalRatings,FirstMondayRealism}
+However, the process by which these ratings are produced is effectively a ``black box,'' protected as proprietary intellectual property. It functions as a deterministic mapping from dozens of specific attributes (for example, sprint speed, ball control, aggression) to a final score. If this aggregation mechanism contains latent biases---for instance, favouring players from prestigious leagues, privileging certain nationalities, or weighting ``intangible'' traits differently across demographic groups---then the resulting ratings risk institutionalising and reinforcing inequality.\cite{MDPI_MLBiasSurvey,GoogleRAI} When machine learning models are trained to imitate this system, they do not only learn how the game operates; they may also internalise and reproduce the subjective preferences and biases of its creators.\cite{MDPI_EthicalInjury}
+
+This research examines the extent of such ``bias propagation'' using the FIFA 23 dataset. Unlike real-world match data, which is inherently noisy and stochastic, video game data is curated and constructed. It reflects the collective judgement of a large network of data reviewers.\cite{GoalRatings,FirstMondayRealism} A machine learning model that predicts FIFA ratings with high accuracy therefore functions as a ``mirror of subjectivity,'' reflecting the football community’s shared judgements and biases back to us. Understanding the shape of this reflection is important. As AI systems are increasingly deployed in high-stakes applications in sport---such as automated scouting, injury prediction, and contract valuation\cite{MDPI_EthicalInjury,MDPI_XAI_TeamPerformance}---the risk of embedding historical biases into automated decision pipelines becomes more serious. If a model learns from the data that ``Elite'' players predominantly come from Western Europe and tend to have high ``International Reputation,'' it may systematically undervalue players from emerging football markets, thereby creating a feedback loop of exclusion.\cite{CampbellMaloney2022,FIFA22RaceBias}
+
+To structure this investigation, we formulated two primary research questions that connect predictive performance with algorithmic ethics:
+\begin{itemize}
+\item RQ1: To what extent do machine learning models trained on FIFA 23 player data replicate bias related to nationality and league, and how can fairness metrics such as Demographic Parity, Equal Opportunity, and Disparate Impact Ratio (DIR) help detect this?
+\item RQ2: How can Explainable AI techniques (e.g. SHAP) and model comparison guide bias-mitigation strategies and improve the perceived fairness of football player rating models?
+\end{itemize}
+
+To address these questions, we implemented a structured data science workflow. We obtained the full FIFA 23 male players dataset, applied extensive feature engineering to manage high-cardinality categorical data, and trained four regression models to predict player ratings.\cite{Kaggle_FC24} The best-performing model---a Random Forest Regressor---was then subjected to a fairness audit. We examined whether the model introduced new fairness gaps (``hallucinated'' bias) or simply reproduced disparities already present in the ground truth labels. We also used SHAP analysis to investigate how the model uses key features, focusing on whether ``International Reputation'' serves as a main pathway for unfairness or whether bias is more diffuse, encoded in correlations between physical and technical attributes.\cite{LundbergLee2017,DiVA_XAI_Football}
+
+This report is organised to provide a detailed account of the research process. After reviewing relevant literature on algorithmic fairness and sports analytics, we describe the methodology, including sampling decisions and feature selection. We then present a comprehensive evaluation of model performance and fairness metrics, interpreted through football domain knowledge. Finally, we discuss the ethical implications of the findings and outline mitigation strategies, contributing to the ongoing discussion on responsible AI in sport.
+
+\section{Literature Review}
+The fairness of sports analytics models sits at the intersection of three overlapping areas: machine learning fairness, explainable artificial intelligence (XAI), and critical data studies in sport. This section summarises the most relevant literature to situate our analysis of FIFA 23 ratings.
+
+\subsection{Algorithmic Bias and Fairness in Machine Learning}
+The notion of ``fairness'' in machine learning has evolved from a broad normative concept into a domain with formal definitions and metrics. Early approaches assumed that simply removing sensitive attributes such as race or nationality from the training data---``fairness through unawareness''---would eliminate bias. However, work on responsible AI has shown that this assumption is flawed because of ``redundant encoding,'' where non-sensitive features act as proxies for sensitive ones.\cite{GoogleRAI,MDPI_MLBiasSurvey} For example, in a spatial dataset, a zip code can closely approximate race; in a football dataset, ``League'' or ``Club'' can act as proxies for nationality or economic status.
+
+To address this, the field has developed a set of statistical fairness metrics. Demographic Parity (DP), or Statistical Parity, requires that the probability of a positive prediction be independent of group membership ($P(\hat{Y}=1|A=a) = P(\hat{Y}=1|A=b)$).\cite{FairlearnMetrics,SuperwiseFairnessIntro} Although intuitive, DP is often criticised in merit-based contexts such as sport, where base rates can differ between groups for reasons related to infrastructure, participation rates, or population size. As an alternative, Equality of Opportunity, formalised by Hardt, Price, and Srebro (2016), has gained prominence in performance-focused domains. It requires that the True Positive Rate (TPR) be equal across groups ($P(\hat{Y}=1|Y=1, A=a) = P(\hat{Y}=1|Y=1, A=b)$), ensuring that qualified individuals from different backgrounds have the same chance of being selected.\cite{MITFairnessCriteria,YardstickEqualOpp} This distinction is central to our study: should the model produce equal numbers of elite players from Norway and Brazil (DP), or should it correctly identify elite players from each country at similar rates, regardless of their relative frequency (Equal Opportunity)?
+
+\subsection{Bias and Representation in Sports Data}
+Sociological work has long examined how race and geography shape the representation of athletes. A notable study by Campbell and Maloney, ``White digital footballers can't jump: (re)constructions of race in FIFA 20,'' offers empirical evidence of racial stereotyping within the same family of datasets we analyse.\cite{CampbellMaloney2022} They found that Black digital players were disproportionately assigned higher physical attributes (Sprint Speed, Jumping, Strength) but lower technical and mental attributes than comparable White players. This pattern mirrors the familiar ``natural athlete'' stereotype in sports commentary, in which Black athletes are praised for physical attributes and White athletes for ``intelligence'' or ``work rate.''\cite{FirstMondayRealism,FIFA22RaceBias}
+
+Bias embedded in input features complicates fairness analysis in supervised learning. When the ground truth---the FIFA attribute set---already encodes assumptions such as ``players from Region X are less technical,'' a model trained to minimise error will faithfully reproduce these patterns.\cite{CampbellMaloney2022} In this sense, the model becomes a ``faithful mirror'' of a biased reality. This raises a central question: is a model unfair if it accurately predicts a biased human rating, or is it simply accurate? Our research uses fairness metrics to quantify this replication and to distinguish between the model’s predictive behaviour (error rates) and the allocative disparities embedded in the data.\cite{MDPI_MLBiasSurvey,GoogleRAI}
+
+\subsection{AI in Player Valuation and Scouting}
+Machine learning applied to player valuation is a growing area within sports analytics. Several studies use FIFA data as a proxy for player quality to predict transfer market values, consistently finding that ``International Reputation'' and ``Potential'' are heavily weighted predictors.\cite{IEEE_FIFA_Value,BehravanRazavi,Arxiv_XAI_MarketValue} Behravan and Razavi showed that machine learning models, especially Random Forests and Neural Networks, can outperform traditional linear models when estimating player value by capturing non-linear relationships between age, position, and performance attributes.\cite{BehravanRazavi} Other work has explored ensemble modelling to predict transfer values using a combination of performance, age, and contextual variables.\cite{IEEE_FIFA_Value,AlbertiniThesis}
+
+Beyond valuation, AI is increasingly used in scouting and recruitment. Systematic reviews highlight both the potential and the limitations of unsupervised learning and clustering for identifying promising players in large datasets.\cite{AI_FootballScouting_SLR,AlbertiniThesis} These studies emphasise that AI tools must complement, rather than replace, human scouts, and they raise concerns about automation bias when decision-makers defer too readily to model outputs.\cite{MDPI_EthicalInjury}
+
+\subsection{Explainable AI (XAI) in Sports}
+Explainable AI techniques have become essential for making complex non-linear models usable in decision-making contexts. SHAP (SHapley Additive exPlanations), grounded in cooperative game theory, has emerged as a widely adopted method for interpreting tree-based models.\cite{LundbergLee2017} By quantifying the marginal contribution of each feature to an individual prediction, SHAP helps analysts unpack the reasoning behind a model’s output.\cite{LundbergLee2017,MDPI_XAI_TeamPerformance}
+
+Recent applications of XAI in sport have demonstrated how SHAP values and related techniques can identify key performance metrics and highlight which factors drive model predictions.\cite{DiVA_XAI_Football,MDPI_XAI_TeamPerformance} In football, these methods have been used to explain both player-level and team-level models, offering insights that can inform tactical analysis and recruitment decisions.\cite{DiVA_XAI_Football} In the context of this study, SHAP is central to answering RQ2. It allows us to visualise whether the model relies heavily on ``International Reputation'' or ``League'' when generating ratings, or whether it primarily uses skill-related attributes. This shifts the analysis beyond performance metrics such as $R^2$ and towards understanding how the model arrives at its decisions.\cite{LundbergLee2017,MDPI_MLBiasSurvey}
+
+\section{Methodology}
+This section describes the data science pipeline used to analyse the FIFA 23 dataset. The methodology was designed to support reproducibility, statistical robustness, and alignment with established practice for tabular regression and fairness auditing.
+
+\subsection{Data Source and Sampling}
+The main data source is the FIFA 23 male players dataset from Kaggle.\cite{Kaggle_FC24} The original dataset is large, containing approximately 10 million player-season rows sourced from multiple game updates over the title’s lifecycle. This level of granularity captures how player ratings change over time in response to real-world performance.
+
+To ensure that the analysis was computationally manageable while remaining representative, we drew a stratified random sample of 1{,}000{,}000 rows. Stratification was implicitly preserved across important dimensions such as rating bands and leagues, helping to avoid over-representation of low-rated players or, conversely, of elite players. This sample size provides enough data to train complex non-linear models without making training times for SVR or ensemble methods prohibitive.\cite{Kaggle_FC24}
+\subsection{Exploratory Data Analysis}
+
+Before training models, we performed an exploratory analysis of the sampled FIFA 23 dataset to understand the marginal distribution of Overall ratings and how they vary across league levels. This helped to validate that the sample is representative and to provide context for the subsequent modelling and fairness experiments.
+
+We first examined the marginal distribution of Overall ratings across all players (Figure~\ref{fig:overall_dist}) to check for skewness and the prevalence of elite ratings.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\linewidth]{fig_overall_distribution.pdf}
+\caption{Distribution of Overall ratings in the sampled FIFA 23 dataset (1M rows). The histogram shows the concentration of players in the mid-rating bands and the relatively small mass of elite players (Overall $\ge 80$), which motivates the use of imbalanced-fairness metrics later in the analysis.}
+\label{fig:overall_dist}
+\end{figure}
+
+We then analysed how these ratings vary across league levels (1 = top tier) to validate the expected concentration of stronger players in higher divisions (Figure~\ref{fig:league_boxplot}).
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\linewidth]{fig1_league_boxplot.pdf}
+\caption{Overall rating distribution by league level (1 = top tier). Higher league levels are associated with systematically higher Overall ratings, reflecting the concentration of elite players in top-tier competitions.}
+\label{fig:league_boxplot}
+\end{figure}
+
+To understand how core skill attributes are distributed in the sample, 
+we visualised histograms for six composite stats: pace, shooting, passing, 
+dribbling, defending and physic (Figure~\ref{fig:eda_key_stats}).
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\linewidth]{fig_eda_key_stats.pdf}
+\caption{Histograms of key composite attributes (pace, shooting, passing, dribbling, defending, physic) in the sampled FIFA 23 dataset. The distributions show that most players cluster in mid-range values, with relatively few extreme outliers, which supports the use of standard regression methods on these inputs.}
+\label{fig:eda_key_stats}
+\end{figure}
+
+We also computed pairwise correlations between Overall and a set of 
+core attributes to understand how strongly each feature is linearly 
+associated with the target (Figure~\ref{fig:eda_corr_heatmap}).
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\linewidth]{fig_eda_corr_heatmap.pdf}
+\caption{Correlation heatmap for Overall, potential, age and key composite attributes. Strong positive correlations between Overall and variables such as potential, movement\_reactions and mentality\_composure foreshadow their importance in the subsequent Random Forest and XGBoost models.}
+\label{fig:eda_corr_heatmap}
+\end{figure}
+
+
+\subsection{Target Variable}
+The target variable for all models is the continuous Overall rating, recorded as an integer between 1 and 99.
+
+\subsection{Feature Set}
+We selected a broad set of features to represent each player’s profile:
+\begin{itemize}
+\item Numeric Stats: pace, shooting, passing, dribbling, defending, physic, movement\_reactions, potential, age, height\_cm, weight\_kg, and detailed skill attributes such as skill\_ball\_control, power\_shot\_power, and mentality\_composure.
+\item Categorical Attributes: league\_name, club\_name, nationality\_name, work\_rate, preferred\_foot, body\_type, real\_face.
+\item Exclusions for Leakage: We explicitly removed variables that are downstream effects of the rating rather than genuine predictors. Specifically, value\_eur, wage\_eur, and release\_clause\_eur were excluded. Because in-game financial metrics are deterministically derived from Overall rating and age, including them would introduce data leakage, inflating model performance and obscuring the true relationship between skills and ratings.\cite{IEEE_FIFA_Value,BehravanRazavi}
+\end{itemize}
+
+\subsection{Feature Engineering}
+Given the mixture of continuous and categorical variables, we implemented a multi-step feature engineering pipeline.
+
+\subsubsection{High-Cardinality Categorical Encoding}
+The dataset includes categorical variables with high cardinality: league\_name (dozens of leagues), club\_name (hundreds of clubs), and nationality\_name (over 150 nations). Using standard One-Hot Encoding (OHE) would dramatically expand the feature space, leading to sparsity and potential degradation of tree-based model performance. Instead, we applied Frequency Encoding. Each category was replaced with its frequency count in the dataset.\cite{AlbertiniThesis}
+\begin{itemize}
+\item Rationale: Frequency Encoding captures how common a category is. A player from the ``Premier League'' (high frequency) obtains a different value from a player in the ``Finnish Veikkausliiga'' (low frequency), approximating the size and prominence of the league without incurring the memory costs of OHE.
+\end{itemize}
+
+\subsubsection{Low-Cardinality Categorical Encoding}
+For variables with a small number of categories---preferred\_foot (Left/Right), work\_rate (9 combinations of High/Med/Low), body\_type (Lean/Normal/Stocky/Unique), and real\_face (Yes/No)---we used One-Hot Encoding.
+\begin{itemize}
+\item Rationale: OHE avoids imposing an artificial order on nominal categories (e.g., treating ``Left'' as smaller than ``Right'') and keeps dimensionality manageable due to the limited number of levels.\cite{AlbertiniThesis}
+\end{itemize}
+
+\subsubsection{Data Cleaning}
+\begin{itemize}
+\item Sparse/Text Removal: Columns with unstructured text or complex string lists, such as player\_positions (e.g., ``ST, LW, CF'') and loaned\_from, were dropped to maintain a dense, structured feature matrix.
+\item Imputation: Missing values in numerical columns were imputed using the median calculated on the training split. The median is preferred to the mean for sports attributes, which are often skewed by a small group of exceptionally strong players.\cite{Kaggle_FC24}
+\end{itemize}
+\begin{table}[htbp]
+\scriptsize
+\centering
+\caption{Summary of dataset and splits after preprocessing}
+\label{tab:data_summary}
+\begin{tabular}{@{}p{0.26\columnwidth}p{0.50\columnwidth}r@{}}
+\toprule
+\textbf{Quantity} & \textbf{Description} & \textbf{Value} \\
+\midrule
+Total rows (raw) &
+All FIFA~23 male player--seasons &
+10{,}003{,}590 \\
+
+Working sample &
+Rows used for modelling (random sample from \texttt{male\_players}) &
+1{,}000{,}000 \\
+
+Features before selection &
+Numeric + encoded categorical features used in the design matrix &
+72 \\
+
+Features after correlation filter &
+Features retained for Random Forest importance ranking &
+59 \\
+
+Final features used in models &
+Top RF-ranked features after variance and correlation filtering &
+40 \\
+
+Train size &
+Training split ($\approx 70\%$ of working sample) &
+699{,}975 \\
+
+Validation size &
+Validation split ($\approx 15\%$ of working sample) &
+150{,}025 \\
+
+Test size &
+Held-out test split ($\approx 15\%$ of working sample) &
+150{,}000 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+
+\subsubsection{Feature Selection (3-Step Process)}
+To improve interpretability and reduce overfitting, we applied a staged feature selection procedure:
+\begin{itemize}
+\item Step 1: Removal of zero-variance features (constant columns).
+\item Step 2: Correlation Filter. We removed one variable from each pair with a Pearson correlation coefficient $|r| > 0.95$. In the FIFA data, attributes such as sprint\_speed and acceleration are highly correlated; retaining both introduces redundancy (multicollinearity) without additional signal.
+\item Step 3: Importance-Based Selection. We trained a preliminary Random Forest Regressor on the training set and computed feature importances (based on Gini impurity reduction). We then retained the top 40 features. This focused the final models on attributes with high predictive signal, highlighting variables such as movement\_reactions, potential, and ball\_control.\cite{IEEE_FIFA_Value,BehravanRazavi}
+\end{itemize}
+
+\subsection{Models Compared}
+
+We framed Overall rating prediction as a supervised regression problem on tabular data and compared four algorithms, each representing a distinct modelling paradigm. All models operated on the same set of 40 selected features and the same train--validation--test split, enabling a fair comparison. Performance was evaluated using Mean Absolute Error (MAE), Root Mean Squared Error (RMSE) and the coefficient of determination ($R^2$), computed consistently via a shared evaluation helper.
+
+\begin{description}
+    \item[Linear Regression.] 
+    Linear Regression serves as the most basic benchmark: a parametric model that assumes a linear relationship between the input features and the target \emph{Overall} rating. We applied z-score normalisation (StandardScaler) to all features prior to fitting, ensuring that coefficients are on comparable scales and numeric conditioning is improved. The model was trained using Ordinary Least Squares (OLS) on the full training split.
+
+    In terms of performance, Linear Regression achieved an $R^2$ of approximately 0.93 on the validation and test sets, with RMSE around 1.9 rating points. This means that, on average, predictions deviate from the true rating by nearly two points, and a noticeable fraction of the variance in Overall remains unexplained. These results indicate that the FIFA rating function is substantially non-linear: a purely linear combination of attributes cannot fully capture the complex mapping from skills and physical attributes to Overall. Within the project, Linear Regression therefore provides a useful baseline against which to judge the added value of more expressive models.
+
+    \item[Random Forest Regressor.] 
+    The Random Forest is an ensemble method that constructs a large number of decision trees on bootstrapped samples of the training data and averages their predictions. Because it partitions the feature space recursively, it can naturally capture non-linear interactions and conditional effects without requiring explicit feature transformations or scaling. We used a moderately large number of trees and default depth constraints, enabling the model to fit complex relationships while keeping training time manageable.
+
+    On the FIFA 23 sample, the Random Forest emerged as the strongest model overall, achieving near-perfect fit with test $R^2 \approx 0.987$ and RMSE well below 1 rating point. The gap between training and validation performance was present but controlled, indicating limited overfitting relative to model capacity. Importantly, the Random Forest handles mixed numeric and encoded categorical features well and is compatible with SHAP’s TreeExplainer, making it not only accurate but also amenable to post-hoc interpretation. For these reasons, it was selected as the \emph{primary} model for all subsequent fairness and explainability analyses.
+
+    \item[XGBoost Regressor.] 
+    XGBoost is an optimised implementation of gradient-boosted decision trees, where trees are added sequentially, each one trained to correct the residual errors of the previous ensemble. Compared to Random Forests, gradient boosting often achieves higher accuracy on tabular data at the cost of increased sensitivity to hyperparameters. In this project, we used standard XGBoost regression with tuned learning rate, maximum depth and number of estimators, but without an exhaustive hyperparameter search due to computational constraints.
+
+    XGBoost attained performance very close to the Random Forest, with validation and test $R^2$ values around 0.99 and RMSE slightly above that of the Random Forest. The model thus confirmed that tree-based methods are well suited to this task and that there is little headroom left for further accuracy gains on the sampled data. However, XGBoost’s training time and tuning complexity are higher, and its SHAP explanations are conceptually similar to those for the Random Forest. Consequently, XGBoost mainly plays a confirmatory role: it shows that the Random Forest’s performance is competitive with a state-of-the-art boosting approach and that the fairness patterns we observe are not artefacts of a single tree ensemble implementation.
+
+    \item[Support Vector Regression (SVR).] 
+    Support Vector Regression with a Radial Basis Function (RBF) kernel represents a fundamentally different approach: instead of building decision trees, it implicitly maps the data into a high-dimensional feature space and fits a linear model there. This allows it to model complex non-linear relationships while maintaining a convex optimisation objective. However, standard kernel SVR scales cubically with the number of samples ($O(n^3)$), which makes direct training infeasible on hundreds of thousands of players.
+
+    To make SVR tractable, we first applied Principal Component Analysis (PCA) to reduce the feature space to a small number of principal components (e.g. 10) and then trained the RBF-SVR on a 10,000-row random subsample of the training data. Evaluation was likewise conducted on corresponding subsamples of the validation and test sets. Under this regime, SVR achieved performance comparable to Linear Regression (test $R^2$ around 0.93 and RMSE near 2.0), significantly worse than both tree ensembles despite the increased computational cost. This suggests that, for this dataset, mapping into a smooth kernel space does not yield additional structure beyond what is already captured by tree-based models, and that the rating function’s non-linearities are better represented by hierarchical splits than by global kernel functions.
+\end{description}
+
+In summary, the model comparison experiments show that:
+\begin{itemize}
+    \item simple linear models and kernel-based SVR struggle to match the fidelity of the FIFA rating system, leaving a non-trivial portion of variance unexplained;
+    \item tree-based ensembles (Random Forest and XGBoost) achieve near-perfect accuracy, with Random Forest offering an attractive balance of performance, robustness and interpretability;
+    \item the choice of Random Forest as the reference model for fairness evaluation and SHAP-based explainability is empirically justified by these results, as it represents a high-accuracy yet reasonably interpretable approximation of the underlying rating pipeline.
+\end{itemize}
+
+
+\subsection{Fairness Setup}
+To evaluate RQ1, we converted the continuous regression outputs into a binary classification problem for fairness analysis.\cite{FairlearnMetrics,SuperwiseFairnessIntro}
+\begin{itemize}
+\item Threshold: Players were labelled as having a ``High Rating'' (1) if their predicted Overall was $\ge 80$, and 0 otherwise.
+\item Sensitive Attributes:
+\begin{itemize}
+\item A) League Grouping: ``Top 5'' (Premier League, La Liga, Bundesliga, Serie A, Ligue 1) versus ``OtherLeagues''.
+\item B) Nationality: We analysed key nationalities, using England as the reference group because of its large sample size and its common role as a baseline in football analytics.
+\end{itemize}
+\item Metrics Defined:
+\begin{itemize}
+\item Demographic Parity (DP): A measure of allocative equality, defined as the positive prediction rate ($P(\hat{Y}=1)$) for each group.\cite{FairlearnMetrics}
+\item Equal Opportunity (TPR): A measure of merit-based equality, defined as the True Positive Rate ($P(\hat{Y}=1 \mid Y=1)$). It captures the proportion of truly high-rated players correctly identified by the model.\cite{MITFairnessCriteria,YardstickEqualOpp}
+\item Disparate Impact Ratio (DIR): Computed as $\frac{P(\hat{Y}=1 \mid A_{\text{target}})}{P(\hat{Y}=1 \mid A_{\text{reference}})}$. A DIR of 1.0 indicates perfect parity; values $< 0.8$ suggest potential adverse impact, and values $> 1.2$ suggest relative privilege.\cite{SuperwiseFairnessIntro,MDPI_MLBiasSurvey}
+\end{itemize}
+\end{itemize}
+
+
+\subsection{Reproducibility}
+
+All experiments were implemented in Python using a standard open-source data science stack. Data loading, cleaning, feature engineering and exploratory analysis were performed with \texttt{pandas} and \texttt{numpy}, which provided efficient operations over the 1M-row sample and seamless integration with parquet storage. Model training and evaluation relied primarily on \texttt{scikit-learn}, which supplied implementations of Linear Regression, Random Forest and Support Vector Regression, as well as utilities for preprocessing (e.g.\ StandardScaler), dimensionality reduction (PCA), train--validation--test splitting and metric computation (MAE, RMSE, $R^2$). The XGBoost regressor was implemented via the \texttt{xgboost} Python API, allowing gradient-boosted tree models to be trained within the same interface as the scikit-learn estimators. For explainability, we used the \texttt{shap} library, specifically \texttt{TreeExplainer}, to compute feature attributions for the Random Forest and to generate global importance plots and summary visualisations.
+
+The dataset was processed and analysed in a Kaggle notebook environment with 30~GB of RAM. After initial loading and preprocessing, the data was split into mutually exclusive Train, Validation and Test sets using \texttt{train\_test\_split} in two stages, yielding an approximate 70/15/15 split over the 1M-row sample. The Validation set was used for model selection and hyperparameter tuning, while all fairness metrics, SHAP analyses and final performance figures were reported on the held-out Test set. This explicit separation ensures that evaluation results are not inflated by inadvertent reuse of training data.
+
+To promote reproducibility, a fixed random seed (\texttt{random\_state = 42}) was applied consistently across all stochastic operations, including:
+\begin{itemize}
+    \item subsampling from the full \texttt{male\_players} table to create the 1M-row working dataset;
+    \item train--validation--test splitting via \texttt{train\_test\_split};
+    \item model initialisation for Random Forest, XGBoost and SVR (where applicable);
+    \item PCA fitting and any randomised components of preprocessing.
+\end{itemize}
+By fixing the random seed in this way, any user rerunning the notebook on the same Kaggle dataset should obtain identical Train/Validation/Test partitions, closely matching model parameter estimates and the same fairness tables and metrics (up to minor numerical differences due to parallelisation or low-level library behaviour). In addition, the use of a shared evaluation helper function for all models ensures that performance metrics are computed in a uniform manner, further enhancing comparability and reproducibility of the reported results.
+
+
+\section{Experiments / Results}
+This section presents the experimental results in three parts: model performance, fairness auditing, and explainability and mitigation studies.
+Before comparing model performance, we first visualised how Overall ratings are distributed across league levels to confirm the expected concentration of higher ratings in top-tier competitions. As suggested by the league-level distributions in Figure~\ref{fig:league_boxplot}, high ratings are heavily concentrated in top-tier leagues.
+
+
+\subsection{Model Performance Comparison}
+We evaluated the four regression models on the held-out test set. Table~\ref{tab:modelperf} summarises the results and highlights differences in how effectively each model captures the logic of the FIFA rating system.
+
+\begin{table}[htbp]
+\centering
+\caption{Model Performance Comparison (Test Set)}
+\label{tab:modelperf}
+\begin{tabular}{lccc}
+\hline
+Model & Test MAE & Test RMSE & Test $R^2$ \\
+\hline
+XGBoost & 0.440 & 0.626 & 0.992 \\
+Random Forest & 0.497 & 0.804 & 0.987 \\
+Linear Regression & 1.495 & 1.915 & 0.926 \\
+SVR (RBF + PCA) & 1.451 & 1.901 & 0.927 \\
+\hline
+\end{tabular}
+\end{table}
+
+The results show a clear divide between tree-based ensemble models (Random Forest, XGBoost) and linear or kernel-based models.
+To complement the tabular summary in Table~\ref{tab:modelperf}, Figure~\ref{fig:model_rmse} visualises the relative RMSE of each model on both validation and test sets.
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\linewidth]{fig2_model_rmse.pdf}
+\caption{Comparison of model performance in terms of RMSE on validation and test sets. Tree-based models (XGBoost and Random Forest) achieve substantially lower RMSE than Linear Regression and SVR, confirming that the FIFA rating function is highly non-linear.}
+\label{fig:model_rmse}
+\end{figure}
+
+
+
+\begin{itemize}
+\item Linear Regression Failure: With an RMSE of $\sim 1.915$, the linear model does not achieve the sub-unit precision reached by the tree-based models. This confirms that the ``Overall'' rating is not well represented as a simple weighted sum of attributes. The underlying formula likely includes thresholds (for example, ``if Speed $> 90$, increase Rating by 2'') and conditional rules (for example, ``Defending stats matter primarily if Position = CB'') that linear models cannot capture without extensive manual feature engineering.\cite{IEEE_FIFA_Value}
+\item The Dominance of Trees: Both XGBoost and Random Forest yielded near-perfect performance ($R^2 > 0.98$). The XGBoost model’s RMSE of 0.626 means its predictions deviate from the true rating by, on average, about 0.6 points---often indistinguishable from the ground truth once ratings are rounded. This suggests that these tree-based models have effectively ``reverse-engineered'' the non-linear, rule-based rating logic used by EA Sports.\cite{IEEE_FIFA_Value,BehravanRazavi}
+\item Model Selection for Analysis: Despite the slight performance advantage of XGBoost, we used the Random Forest model as the primary model for fairness and XAI analyses. Random Forests provide high stability and are well-suited to interpretation with tools such as TreeExplainer, without the hyperparameter sensitivity often associated with gradient boosting. An RMSE of 0.804 is sufficiently low for the Random Forest to act as a credible proxy for the game’s rating logic.\cite{LundbergLee2017,MDPI_XAI_TeamPerformance}
+\end{itemize}
+
+\subsection{Fairness Results (RQ1)}
+To address RQ1, we applied the fairness framework described in the Methodology section to the Random Forest predictions.
+
+\subsubsection{League Fairness}
+We first examined whether the model discriminates between players in the ``Top 5'' European leagues and players in ``Other Leagues.''
+
+\begin{table}[htbp]
+\centering
+\caption{Fairness Metrics by League Grouping (Random Forest)}
+\label{tab:leaguefair}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{lcccc}
+\hline
+Group & Pos Rate (Pred) & Pos Rate (True) & TPR (Eq. Opp.) & DIR (vs Top 5) \\
+\hline
+Top 5 (Ref)   & 0.0225 & 0.0284 & 0.776 & 1.00 \\
+Other Leagues & 0.0218 & 0.0268 & 0.799 & 0.97 \\
+\hline
+\end{tabular}%
+}
+\end{table}
+
+
+The league-level fairness results are somewhat unexpected. The Disparate Impact Ratio (DIR) of 0.97 is close to perfect parity (1.0), and the True Positive Rates (TPR) are very similar, with ``Other Leagues'' even showing a slightly higher TPR (0.799 vs 0.776).
+\begin{itemize}
+\item Implication: The model does not systematically disadvantage players from smaller or less prominent leagues, conditional on their attributes. For example, if a player in the Polish Ekstraklasa has the attribute profile of an 80-rated player, the model is about as likely to classify them as elite as a comparable player in the Premier League.
+\item Replication of Reality: The widely perceived concentration of high-rated players in the Top 5 leagues appears to reflect the underlying attribute distribution rather than a bias in the rating formula. Players in Top 5 leagues simply tend to have higher stats. The model reproduces this stat-based stratification rather than introducing additional league-specific bias.\cite{AI_FootballScouting_SLR,AlbertiniThesis}
+\end{itemize}
+
+\subsubsection{Nationality Fairness}
+When we examined fairness across nationalities, using England as the reference group ($DIR = 1.0$), much larger disparities emerged.
+
+\begin{table}[htbp]
+\centering
+\caption{Fairness Metrics by Nationality (Random Forest)}
+\label{tab:natfair}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{lcccc}
+\hline
+Nationality & $N$ (Sample) & Pos Rate (Pred) & TPR & DIR (vs England) \\
+\hline
+England (Ref) & 13{,}651 & 0.0207 & 0.805 & 1.00 \\
+Germany       & 9{,}723 & 0.0247 & 0.821 & 1.19 \\
+Brazil        & 6{,}669 & 0.0243 & 0.794 & 1.18 \\
+Belgium       & 2{,}547 & 0.0298 & 0.796 & 1.44 \\
+Norway        & 2{,}962 & 0.0179 & 0.750 & 0.87 \\
+Saudi Arabia  & 2{,}711 & 0.0192 & 0.800 & 0.93 \\
+\hline
+\end{tabular}%
+}
+\end{table}
+
+The nationality-level disparities are further illustrated in Figure~\ref{fig:nat_bias}, which focuses on the most frequently occurring nationalities in the sample.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\linewidth]{fig4_nat_bias.pdf}
+\caption{Baseline Disparate Impact Ratio (DIR) by nationality for the ten most frequent nationalities, using England as the reference group (DIR = 1.0). The vertical line at 1.0 represents parity; values above this line indicate relative privilege, while values below indicate potential adverse impact.}
+\label{fig:nat_bias}
+\end{figure}
+
+
+\noindent Interpretation:
+\begin{itemize}
+\item The ``Football Heritage'' Bonus: Countries with strong footballing histories show DIR values notably above 1. Belgium ($DIR \approx 1.44$) and Germany ($DIR \approx 1.19$) are predicted to have elite players at substantially higher rates than England. This pattern aligns with the presence of ``Golden Generation'' squads (for example, Belgium’s cohort including De Bruyne and Lukaku) being reflected in the dataset.\cite{CampbellMaloney2022,FIFA22RaceBias}
+\item Disparate Impact: Conversely, Norway ($DIR \approx 0.87$) appears to experience adverse impact. Despite the presence of world-class players such as Erling Haaland, the average Norwegian player is less likely to be predicted as elite than an equivalent English player.\cite{FirstMondayRealism}
+\item Replicating Bias: The TPR values across nationalities are relatively stable (mostly around 0.80). This suggests that the model is primarily reproducing patterns already present in the data rather than introducing new bias. The model does not significantly under-recognise qualified Norwegian players (TPR is 0.75); rather, the data itself encodes that there are fewer Norwegian players meeting the elite threshold. The model therefore acts as a ``faithful mirror'' of the FIFA database’s hierarchy of national football status.\cite{MDPI_MLBiasSurvey,GoogleRAI}
+\end{itemize}
+
+\subsection{Explainability and Mitigation (RQ2)}
+
+\subsubsection{Explainability with SHAP}
+We applied \texttt{shap.TreeExplainer} to the Random Forest model to analyse its internal logic.\cite{LundbergLee2017}
+\begin{itemize}
+\item Global Importance: SHAP values showed that movement\_reactions and potential are the two most influential features in determining ratings.
+\item Directionality: Higher values for these features consistently push predictions upwards.
+\item Why this matters: movement\_reactions is a contentious attribute in the FIFA community because, unlike clearly physical stats such as pace or strength, it reflects an intangible ``mental'' quality. Its dominance suggests that it functions as a flexible adjustment variable that can increase a player’s Overall rating without changing their visible physical attributes. The model appears to have learned that this feature is a key pathway to a high rating.\cite{DiVA_XAI_Football,MDPI_XAI_TeamPerformance}
+\end{itemize}
+\begin{table}[htbp]
+\small
+\centering
+\caption{Top features by SHAP importance for the Random Forest}
+\label{tab:shap_top}
+\begin{tabular}{@{}cl@{}}
+\toprule
+\textbf{Rank} & \textbf{Feature} \\
+\midrule
+1  & movement\_reactions \\
+2  & potential \\
+3  & age \\
+4  & defending \\
+5  & skill\_ball\_control \\
+6  & goalkeeping\_diving \\
+7  & shooting \\
+8  & mentality\_positioning \\
+9  & physic \\
+10 & dribbling \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsubsection{Mitigation Experiment 1: Ablation Study}
+We initially hypothesised that ``International Reputation'' might be a major driver of nationality-related bias. To test this, we retrained the Random Forest model with this feature removed.
+\begin{itemize}
+\item Result: Model performance remained almost unchanged (with an $R^2$ decrease of approximately 0.0000). Fairness metrics shifted only slightly (for example, Norway’s DIR moved from 0.87 to 0.85; Saudi Arabia’s from 0.93 to 0.96).
+\item Conclusion: These findings support the idea of redundant encoding. Bias is not concentrated solely in the ``International Reputation'' column but is distributed across correlated features. Players from ``favoured'' nations appear to have higher reactions and composure on average, allowing the model to maintain similar biased predictions even when reputation is removed by relying on other features as proxies.\cite{MDPI_MLBiasSurvey,GoogleRAI}
+\end{itemize}
+Figure~\ref{fig:norep_experiment} summarises the effect of removing \texttt{International Reputation} on DIR for a set of illustrative nationalities.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\linewidth]{fig5_norep_experiment.pdf}
+\caption{Effect of removing \texttt{International Reputation} on Disparate Impact Ratio (DIR) for selected nationalities. The dashed line at 1.0 indicates perfect parity. The small shifts between the baseline and ``no reputation'' models confirm that bias is redundantly encoded in other correlated attributes rather than solely in the reputation feature.}
+\label{fig:norep_experiment}
+\end{figure}
+
+\subsubsection{Mitigation Experiment 2: Post-Processing Threshold Adjustment}
+We then attempted a post-processing intervention to address disparities between ``Other Leagues'' and the ``Top 5''. Instead of applying a universal threshold (80) for all players, we calculated an adjusted threshold for the ``Other Leagues'' group to equalise their TPR with that of the Top 5.
+\begin{itemize}
+\item Result: A modest lowering of the threshold for ``Other Leagues'' was sufficient to match the TPR of the Top 5 group, reducing the gap to near zero.
+\item Accuracy Cost: The overall accuracy of the resulting binary classifier changed only minimally.
+\item Conclusion: These results indicate that Equal Opportunity can be achieved through targeted post-processing. By recognising that different groups may follow different score distributions, we can intervene at the decision stage to ensure that the most qualified players from each league are identified, even when they face systemic disadvantages in the underlying data.\cite{FairlearnMetrics,SuperwiseFairnessIntro,MITFairnessCriteria}
+
+Figure~\ref{fig:mitigation_league} compares the True Positive Rates for league groups before and after applying the post-processing threshold adjustment.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\linewidth]{fig6_mitigation.pdf}
+\caption{Equal Opportunity mitigation for league groups. True Positive Rates (TPR) for ``Top 5'' and ``Other Leagues'' before (baseline) and after the threshold adjustment. The post-processing step equalises TPR across groups while leaving overall accuracy largely unchanged.}
+\label{fig:mitigation_league}
+\end{figure}
+
+
+\end{itemize}
+
+\section{Discussion}
+Applying machine learning to player valuation and rating in sport raises ethical risks that go beyond standard concerns about prediction error. These risks relate to feedback loops, the treatment of subjective judgements as objective, and the implications of discrete classification.\cite{MDPI_EthicalInjury,MDPI_MLBiasSurvey}
+
+\subsection{The Feedback Loop of Validation}
+FIFA ratings are not direct physical measurements such as height or weight; they are constructed evaluations derived from the consensus of data reviewers.\cite{GoalRatings,FirstMondayRealism} Nonetheless, they exert real-world influence. Scouts may use them for preliminary screening, fans use them to form opinions about players, and in some cases player contracts may reference them. When we build a highly accurate model to predict these ratings, we are not validating an objective reality but rather the rating methodology implemented by EA Sports. If reviewers carry unconscious biases---for example, consistently underrating the tactical intelligence of players from African nations---then our model will ``launder'' these biases by presenting them as neutral algorithmic outputs. This can create a feedback loop in which AI systems reinforce existing stereotypes, which in turn influence future human ratings, progressively entrenching the bias.\cite{CampbellMaloney2022,FIFA22RaceBias}
+
+\subsection{Subjectivity and ``International Reputation''}
+The feature ``International Reputation'' (1--5 stars) raises specific ethical concerns. It functions as an explicit adjustment factor within the FIFA system, allowing high-profile players to maintain elevated ratings even when their physical attributes decline.\cite{GoalRatings,IEEE_FIFA_Value} Including this feature in our model prioritises predictive accuracy ($R^2$) over merit-based assessment. A model that uses reputation heavily will disadvantage players from smaller football nations or less televised leagues who may match the performance metrics of better-known players but lack visibility. This contributes to a ``rich get richer'' dynamic that conflicts with the aim of fair talent identification.\cite{MDPI_MLBiasSurvey,MDPI_EthicalInjury}
+
+\subsection{Binary Classification Ethics}
+Transforming a continuous performance scale into a binary ``High Rating'' category (Overall $\ge 80$) for fairness analysis also introduces ethical considerations. Any threshold creates edge cases in which a player with a predicted rating of 79.9 is excluded while a player with 80.0 is included. In a real-world scouting setting, rigid binary decisions can lead to the unjust exclusion of capable players who narrowly fall short because of statistical noise or minor biases.\cite{MITFairnessCriteria,SuperwiseFairnessIntro}
+
+\section{Conclusion and Future Work}
+
+This study conducted a comprehensive fairness evaluation of machine learning models trained on FIFA 23 player data. A key technical achievement was the successful reverse-engineering of the FIFA rating system, achieving near-perfect accuracy ($R^2 \approx 0.987$) on a large held-out test set and very low RMSE, thereby demonstrating that the publicly available attributes are sufficient to reconstruct EA Sports' Overall rating with high fidelity. In other words, the models do not approximate an unknown target loosely; they almost exactly reproduce the in-game ratings given access to the same input features.
+
+Beyond raw predictive performance, the project examined the sociotechnical dimensions of fairness, revealing how biases embedded in global football's institutional structures are reflected in algorithmic systems. The fairness analysis shows that the learned model behaves as a \emph{faithful mirror} of existing inequalities rather than an independent source of discrimination. League-level disparities, when assessed using merit-based metrics such as True Positive Rate (TPR), were relatively minor: conditional on already being truly high-rated (Overall $\geq 80$), players in both Top-5 and OtherLeagues enjoyed similar probabilities of being predicted as high-rated. In contrast, substantial allocative disparities were observed between nationalities in terms of Disparate Impact Ratio (DIR), with some countries significantly more likely and others significantly less likely than England to cross the high-rating threshold. These patterns align closely with the distribution of elite ratings in the original FIFA data, suggesting that the model faithfully reproduces a pre-existing hierarchy rooted in historical “football heritage” rather than introducing new bias.\cite{MDPI_MLBiasSurvey,CampbellMaloney2022}
+
+The SHAP analysis further revealed that \texttt{movement\_reactions} functions as a key meta-attribute, acting as a high-level proxy for perceived player quality that combines both tangible and intangible aspects of performance. Its dominant influence illustrates how subjective or culturally specific assessments can be embedded in ostensibly objective technical attributes and then amplified by downstream models. The ablation experiment, in which \texttt{international\_reputation} was removed and yet overall $R^2$ and nationality-wise fairness metrics changed only marginally, highlights a central challenge for fairness: sensitive or reputational information is redundantly encoded across multiple correlated features. Simply deleting one obvious proxy does not eliminate bias when it can be reconstructed from other variables. On the other hand, the post-processing threshold adjustment experiment demonstrated that it is possible to enforce fairness criteria such as Equal Opportunity between league groups by tuning group-specific decision thresholds, achieving more balanced TPRs while leaving accuracy, precision and recall virtually unchanged. This shows that algorithmic fairness measures can reduce some disparities without significantly compromising predictive performance.\cite{LundbergLee2017,MDPI_XAI_TeamPerformance}
+
+\subsection*{Future Work}
+
+Building upon these findings, several directions for future research are proposed to extend the scope and applicability of the current methodology:
+
+\begin{enumerate}
+    \item \textbf{Causal Inference:} Investigate the origins of systematically lower “intangible” attributes among certain nationalities, moving beyond descriptive fairness metrics toward causal explanations. Potential contributing factors include:
+    \begin{itemize}
+        \item scouting or data collection biases (e.g., which leagues and players are most closely monitored);
+        \item cultural rating conventions (e.g., how editors use the scale for different regions or playing styles);
+        \item unequal access to elite training environments, competitions and international exposure that may influence perceived potential and reactions.
+    \end{itemize}
+    Causal models and counterfactual analyses could help distinguish between justified performance differences and artefacts of rating practice.
+
+    \item \textbf{Adversarial Debiasing:} Implement adversarial training frameworks that penalise the model for encoding protected attributes (e.g., nationality or broad geographic region) in its latent feature space. In such approaches, a secondary adversary attempts to recover the protected attribute from the model’s internal representation, and the predictor is trained to minimise both prediction error and the adversary’s success. This may help mitigate indirect bias while preserving overall performance on the rating prediction task.
+
+    \item \textbf{Human-in-the-Loop Debiasing:} Incorporate insights from explainable AI (XAI) into the rating pipeline itself. SHAP-based diagnostics and fairness tables could be surfaced to EA Sports’ data reviewers to highlight where subjective judgements—particularly around intangible qualities such as reactions, potential or composure—appear systematically different across groups. Human reviewers could then iteratively adjust rating guidelines, review outliers and refine attribute definitions in light of fairness evidence.
+
+    \item \textbf{Validation Across Diverse Datasets:} Apply the same fairness evaluation framework to different subsets of football data to test the robustness and generality of the findings, including:
+    \begin{itemize}
+        \item female player datasets (e.g., from FIFA women’s competitions or professional women’s leagues);
+        \item combined datasets of male and female players to study gender-related disparities jointly with nationality and league;
+        \item datasets that include additional stakeholders such as coaches, referees or youth academies, where rating dynamics and fairness concerns may differ.
+    \end{itemize}
+    Such extensions would help assess whether the observed patterns are specific to men’s elite football or more pervasive across the wider football ecosystem.
+
+    \item \textbf{Temporal Fairness Analysis:} Investigate how fairness metrics evolve across FIFA game editions over time. Longitudinal analysis of multiple annual releases could reveal whether nationality and league disparities in ratings are increasing, decreasing or remaining stable, and whether EA’s rating formulas or editorial practices change in response to public scrutiny and fairness debates.
+
+    \item \textbf{Multi-objective Optimisation:} Explore advanced optimisation techniques that explicitly balance predictive performance with fairness constraints across multiple subgroups simultaneously. For example, multi-objective or constrained optimisation could target high $R^2$ while enforcing bounds on DIR or TPR gaps for both league and nationality groups. Comparing such models with the current post-processing approach would clarify the cost and benefits of enforcing fairness at training time rather than only at the decision layer.
+\end{enumerate}
+
+\subsection*{Contributions (Addressing of Research Questions)}
+
+\noindent\textbf{Addressing RQ1}
+\begin{itemize}
+    \item We showed that machine learning models trained on FIFA 23 data reproduce clear nationality-based disparities in access to high ratings: using England as the reference group, Disparate Impact Ratios (DIR) for high predicted ratings ranged from about 0.87 (e.g. Norway, meaning a substantially lower chance of being predicted “high-rated” than an equivalent English player) up to about 1.44 (e.g. Belgium, meaning a substantially higher chance). This pattern closely mirrors the underlying distribution of high Overall labels in the raw FIFA data, indicating that the models largely inherit and stabilise existing cross-country imbalances rather than generating new ones.
+    \item We demonstrated that Equal Opportunity, measured via the true positive rate (TPR), is particularly informative in this context: conditional on already being truly high-rated (Overall $\geq 80$), most large nationality groups achieve a TPR of roughly $\text{TPR} \approx 0.80$. This relative stability across countries shows that, once a player has reached elite status in the labels, the model treats them in a broadly consistent way; the major observed disparities in DIR and Demographic Parity therefore arise primarily from differences in how many players each nationality has above the threshold in the original data, rather than from systematic misclassification by the model itself.
+    \item We quantified that league-based bias is comparatively limited when controlling for player attributes: grouping competitions into ``Top-5'' versus ``OtherLeagues'', the DIR for non–Top-5 players is approximately $DIR \approx 0.97$, with very similar positive prediction rates and TPRs across the two groups. This suggests that, once detailed technical and physical attributes are accounted for, the learned rating function does not strongly penalise players from non-European or lower-status leagues, challenging assumptions that the model’s mapping from attributes to ratings is structurally biased against them.\cite{FairlearnMetrics,SuperwiseFairnessIntro}
+\end{itemize}
+
+\noindent\textbf{Addressing RQ2}
+\begin{itemize}
+    \item We used SHAP to identify \texttt{movement\_reactions} and \texttt{potential} as central drivers of the Random Forest’s predictions, alongside core technical attributes such as defending, dribbling, shooting and pace. These high-impact features are partly “intangible” summary evaluations rather than raw physical measurements, meaning that any historical or reputational bias embedded in them (for example, higher perceived ceiling for certain nationalities or leagues) can be carried forward into the model in a way that is not immediately visible without explainability tools.\cite{LundbergLee2017,DiVA_XAI_Football}
+    \item We demonstrated through an ablation experiment that simply removing explicit proxy variables such as \texttt{international\_reputation} does not substantially change either predictive performance or group-level fairness metrics: the model’s $R^2$ on the test set remains essentially unchanged, and nationality-wise DIR values shift only marginally. This indicates that reputational information is redundantly encoded in other correlated variables (e.g. \texttt{potential}, league and club frequency encodings), and highlights the limitation of naive “feature deletion” as a fairness intervention when structural bias is spread across many features.\cite{MDPI_MLBiasSurvey}
+    \item We implemented a post-processing threshold adjustment that explicitly targets Equal Opportunity between league groups by raising the decision threshold for OtherLeagues until their TPR approximately matches that of the Top-5 leagues. This group-specific thresholding succeeds in aligning TPRs while leaving overall accuracy, precision and recall almost unchanged, illustrating that carefully designed post-processing can reduce certain disparities without materially degrading model performance and providing a concrete example of how fairness interventions can be integrated into an end-to-end rating pipeline.\cite{FairlearnMetrics,MITFairnessCriteria}
+\end{itemize}
+
+\acks{The author would like to thank the teaching staff of the Artificial Intelligence and Machine Learning Modelling and Research Methods modules at Technological University Dublin for their guidance throughout this project, as well as classmates for valuable discussions on fairness in machine learning. The author also acknowledges the maintainers of the FIFA~23 dataset on Kaggle and the open-source communities behind \texttt{pandas}, \texttt{scikit-learn}, \texttt{xgboost} and \texttt{shap}, without whom this work would not have been possible.}
+
+\dci{The author declares that there is no conflict of interest.}
+
+
+\begin{thebibliography}{99}
+
+\bibitem{GoalRatings}
+Goal.com (n.d.) FIFA player ratings explained: How are the card number and stats decided? 
+
+\bibitem{CampbellMaloney2022}
+Campbell J and Maloney M (2022) `White digital footballers can't jump': (re)constructions of race in FIFA 20. \textit{Soccer \& Society}. 
+
+\bibitem{FirstMondayRealism}
+First Monday (n.d.) Realism in FIFA? How social realism enabled platformed racism in a video game. 
+
+\bibitem{FIFA22RaceBias}
+Scholarly Commons (n.d.) Is it in the Game? Reflections of Race-Based Stereotypes in EA SPORTS FIFA 22. 
+
+\bibitem{GoogleRAI}
+Google for Developers (n.d.) Machine Learning Glossary: Responsible AI. 
+
+\bibitem{MDPI_MLBiasSurvey}
+Mehrabi N, Morstatter F, Saxena N, Lerman K and Galstyan A (2022) A survey on bias and fairness in machine learning. \textit{ACM Computing Surveys}. 
+
+\bibitem{FairlearnMetrics}
+Fairlearn (n.d.) Common fairness metrics. 
+
+\bibitem{SuperwiseFairnessIntro}
+Superwise AI (n.d.) A gentle introduction to ML fairness metrics. 
+
+\bibitem{MITFairnessCriteria}
+MIT OpenCourseWare (n.d.) Fairness criteria. In: \textit{Exploring Fairness in Machine Learning for International Development}. 
+
+\bibitem{YardstickEqualOpp}
+Yardstick (n.d.) equal\_opportunity: Equal opportunity metric. 
+
+\bibitem{MDPI_EthicalInjury}
+MDPI (n.d.) Ethical bias in AI-driven injury prediction in sport: A narrative review of athlete health data, autonomy and governance. 
+
+\bibitem{AI_FootballScouting_SLR}
+ResearchGate (n.d.) Artificial intelligence in football scouting: Systematic literature review and application with unsupervised machine learning. 
+
+\bibitem{AlbertiniThesis}
+Albertini D (2023) \textit{Football Data Analytics: The Science of Talent. Machine Learning Predictions for Player Scouting}. Master’s thesis, Luiss University. 
+
+\bibitem{IEEE_FIFA_Value}
+IEEE Xplore (n.d.) Predict the value of football players using FIFA video game data and machine learning techniques. 
+
+\bibitem{BehravanRazavi}
+Behravan M and Razavi S (n.d.) A novel machine learning method for estimating football players' value in the transfer market. 
+
+\bibitem{Arxiv_XAI_MarketValue}
+arXiv (n.d.) Explainable artificial intelligence model for identifying market value in professional soccer players. 
+
+\bibitem{DiVA_XAI_Football}
+DiVA Portal (n.d.) Explainable AI in football: Enhancing XGBoost interpretation with SHAP, counterfactuals and LLM. 
+
+\bibitem{LundbergLee2017}
+Lundberg SM and Lee S-I (2017) A unified approach to interpreting model predictions. In: \textit{Advances in Neural Information Processing Systems}. 
+
+\bibitem{MDPI_XAI_TeamPerformance}
+MDPI (n.d.) Predicting football team performance with explainable AI: Leveraging SHAP to identify key team-level performance metrics. \textit{Future Internet}. 
+
+\bibitem{Kaggle_FC24}
+Kaggle (n.d.) EA Sports FC 23 complete player dataset. 
+
+\end{thebibliography}
+\end{document}
